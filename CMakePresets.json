@@ -31,7 +31,7 @@
       }
     },
     {
-      "name": "_clion_msvc_x86",
+      "name": "_msvc_x86",
       "hidden": true,
       "vendor": {
         "jetbrains.com/clion": {
@@ -40,10 +40,18 @@
       }
     },
     {
+      "name": "_willow",
+      "hidden": true,
+      "cacheVariables": {
+        "BLCORE_FLAVOUR": "WILLOW"
+      }
+    },
+    {
       "name": "msvc-x86-dbg",
       "inherits": [
         "_base",
-        "_clion_msvc_x86",
+        "_msvc_x86",
+        "_willow",
         "_debug"
       ]
     },
@@ -51,7 +59,8 @@
       "name": "msvc-x86-rel",
       "inherits": [
         "_base",
-        "_clion_msvc_x86",
+        "_msvc_x86",
+        "_willow",
         "_release"
       ]
     }

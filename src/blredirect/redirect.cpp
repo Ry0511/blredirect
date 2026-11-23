@@ -1,27 +1,29 @@
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#include "blcore/blcore.h"
+#include "blcore/engine/engine.h"
+#include "blcore/util/common.h"
+#include "blcore/util/hook.h"
+#include "blcore/util/logging.h"
+#include "blcore/util/sigscan.h"
 
-#include <MinHook.h>
 #include <libhat.hpp>
 
-#include <atomic>
 #include <string>
 #include <unordered_map>
 
+#include "blcore/ue3/uobject/uclass.h"
+#include "blcore/ue3/uobject/uobject.h"
 #include "blredirect/engine.h"
-#include "blredirect/hooks.h"
-#include "blredirect/logging.h"
-#include "blredirect/unreal_types.h"
+#include "blredirect/flags.h"
+#include "blredirect/redirect.h"
+#include "blredirect/types.h"
 
 namespace blredirect {
 
-namespace {
+namespace engine = blcore::engine;
+namespace hook = blcore::hook;
+namespace ue3 = blcore::ue3;
 
-using ue3::FObjectExport;
-using ue3::UClass;
-using ue3::ULinkerLoad;
-using ue3::UObject;
+namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 // | GLOBALS |
@@ -48,13 +50,9 @@ constexpr auto CREATE_EXPORT_SIG = hat::compile_signature<
     " A3"                    // mov [GSerializedExportIndex], eax
     >();
 
-using CreateExportFn = UObject*(__thiscall*)(ULinkerLoad * self, int32_t index);
-
-using IsDebuggerPresentFn = BOOL(WINAPI*)();
+using CreateExportFn = ue3::UObject*(__thiscall*)(ue3::UObject * self, int32_t index);
 
 CreateExportFn fn_create_export = nullptr;
-IsDebuggerPresentFn fn_is_debugger_present = nullptr;
-std::atomic hooks_installed{false};
 
 // NOLINTNEXTLINE(*-throwing-static-initialization)
 std::unordered_map<uint64_t, bool> mod_packages;
@@ -66,12 +64,12 @@ std::unordered_map<uint64_t, bool> mod_packages;
 // HACK - since if we redirect every load we will hit the memory limit quite quickly and
 //  crash. So instead we only redirect an export if the package file itself is not cooked which
 //  means it has been modified (saved with the editor).
-bool is_mod_package(ULinkerLoad* linker, const FObjectExport& exp) {
+bool is_mod_package(ue3::UObject* linker, const FObjectExport& exp) {
     int32_t top_index = exp.OuterIndex - 1;
-    const FObjectExport* top = linker->ExportMap.at(top_index);
+    const FObjectExport* top = export_map(linker).at(top_index);
     while (top != nullptr && top->OuterIndex > 0) {
         top_index = top->OuterIndex - 1;
-        top = linker->ExportMap.at(top_index);
+        top = export_map(linker).at(top_index);
     }
 
     if (top == nullptr || top->OuterIndex != 0) {
@@ -84,14 +82,17 @@ bool is_mod_package(ULinkerLoad* linker, const FObjectExport& exp) {
     auto [it, inserted] = mod_packages.try_emplace(key, false);
 
     if (inserted) {
-        constexpr uint32_t PKG_Cooked = 0x8;
-        const std::wstring package = ue3::get_export_path_name(linker, top_index, nullptr, true);
-        const std::wstring file = ue3::find_package_file(package.c_str());
-        const auto flags = file.empty() ? std::nullopt : ue3::read_package_flags(file);
+        const std::wstring package = get_export_path_name(linker, top_index, nullptr, true);
+        const std::wstring file = find_package_file(package.c_str());
+        const auto flags = file.empty() ? std::nullopt : read_package_flags(file);
 
         it->second = flags.has_value() && (*flags & PKG_Cooked) == 0;
         if (it->second) {
-            BLREDIRECT_LOG("{} is a mod package, redirecting to: {}", narrow(package), narrow(file));
+            BLCORE_INFO(
+                "{} is a mod package, redirecting to: {}",
+                blcore::util::narrow(package),
+                blcore::util::narrow(file)
+            );
         }
     }
 
@@ -102,40 +103,44 @@ bool is_mod_package(ULinkerLoad* linker, const FObjectExport& exp) {
 // | Load/Find Export |
 ////////////////////////////////////////////////////////////////////////////////
 
-UObject* load_from_package(ULinkerLoad* linker, int32_t index, const FObjectExport& exp) {
-    const FObjectExport* outer_export = linker->ExportMap.at(exp.OuterIndex - 1);
+ue3::UObject* load_from_package(ue3::UObject* linker, int32_t index, const FObjectExport& exp) {
+    const FObjectExport* outer_export = export_map(linker).at(exp.OuterIndex - 1);
     if (outer_export == nullptr) {
         return nullptr;
     }
 
     if (outer_export->OuterIndex != 0) {
-        UObject* group = ue3::index_to_object(linker, exp.OuterIndex);
+        ue3::UObject* group = index_to_object(linker, exp.OuterIndex);
         const bool group_is_cooked_copy = group != nullptr
-                                          && group->Linker != nullptr
-                                          && group->Linker->LinkerRoot != ue3::get_outermost(group);
+                                          && group->Linker() != nullptr
+                                          && linker_root(group->Linker()) != outermost(group);
 
         if (group == nullptr || group_is_cooked_copy) {
             return nullptr;
         }
     }
 
-    auto* cls = reinterpret_cast<UClass*>(ue3::index_to_object(linker, exp.ClassIndex));
+    auto* cls = reinterpret_cast<ue3::UClass*>(index_to_object(linker, exp.ClassIndex));
     if (cls == nullptr) {
         return nullptr;
     }
 
-    constexpr uint32_t LOAD_NoWarn = 0x2;
-    const std::wstring path = ue3::get_export_path_name(linker, index, nullptr, true);
-    return ue3::static_load_object(cls, nullptr, path.c_str(), nullptr, LOAD_NoWarn);
+    const std::wstring path = get_export_path_name(linker, index, nullptr, true);
+    return engine::static_load_object(cls, nullptr, path.c_str(), nullptr, LOAD_NoWarn);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // | CreateExport Hook |
 ////////////////////////////////////////////////////////////////////////////////
 
-UObject* __fastcall create_export_hook(ULinkerLoad* self, void* /*edx*/, int32_t index) {
-    constexpr uint32_t EF_ForcedExport = 0x1;
-    const FObjectExport* exp = self->ExportMap.at(index);
+ue3::UObject* __fastcall create_export_hook(
+    ue3::UObject* self,
+#ifndef WILLOW64
+    void* /*edx*/,
+#endif
+    int32_t index
+) {
+    const FObjectExport* exp = export_map(self).at(index);
 
     // Just as a quick note a Forced Export is an object that has been copied in its entirety to
     // another package. The engine loads it under the same name but loads it from the cooked package
@@ -157,7 +162,7 @@ UObject* __fastcall create_export_hook(ULinkerLoad* self, void* /*edx*/, int32_t
         return fn_create_export(self, index);
     }
 
-    UObject* obj = load_from_package(self, index, *exp);
+    ue3::UObject* obj = load_from_package(self, index, *exp);
     if (obj != nullptr) {
         return obj;
     }
@@ -165,59 +170,39 @@ UObject* __fastcall create_export_hook(ULinkerLoad* self, void* /*edx*/, int32_t
     return fn_create_export(self, index);
 }
 
+}  // namespace
+
 ////////////////////////////////////////////////////////////////////////////////
 // | ENTRY |
 ////////////////////////////////////////////////////////////////////////////////
 
-bool try_install() {
-    const auto create_export = hat::find_pattern(CREATE_EXPORT_SIG, ".text");
-    if (!create_export.has_result()) {
+bool install() {
+    void* create_export = blcore::sigscan::find("ULinkerLoad::CreateExport", CREATE_EXPORT_SIG);
+    const bool found_engine = find_engine();
+
+    if (engine::static_load_object_address() == nullptr) {
+        BLCORE_ERROR("StaticLoadObject isn't available");
+    }
+
+    if (engine::gmalloc().data() == nullptr) {
+        BLCORE_ERROR("GMalloc isn't available");
+    }
+
+    if (
+        create_export == nullptr
+        || !found_engine
+        || engine::static_load_object_address() == nullptr
+        || engine::gmalloc().data() == nullptr
+    ) {
         return false;
     }
 
-    if (!ue3::init()) {
-        BLREDIRECT_LOG("failed to initialise - not redirecting anything");
-        return true;
-    }
-
-    auto* target = static_cast<void*>(create_export.get());
-    const auto ret = MH_CreateHook(
-        target,
-        reinterpret_cast<void*>(&create_export_hook),
-        reinterpret_cast<void**>(&fn_create_export)
+    return hook::install(
+        "ULinkerLoad::CreateExport",
+        create_export,
+        reinterpret_cast<CreateExportFn>(&create_export_hook),
+        &fn_create_export
     );
-
-    if (ret != MH_OK || MH_EnableHook(target) != MH_OK) {
-        BLREDIRECT_LOG("failed to hook ULinkerLoad::CreateExport: {}", MH_StatusToString(ret));
-        return true;
-    }
-
-    BLREDIRECT_LOG("hooked ULinkerLoad::CreateExport at {}", target);
-    return true;
-}
-
-BOOL WINAPI is_debugger_present_hook() {
-    if (!hooks_installed.load() && try_install()) {
-        hooks_installed.store(true);
-    }
-    return fn_is_debugger_present();
-}
-
-}  // namespace
-
-void install_hooks() {
-    void* target = nullptr;
-    const auto ret = MH_CreateHookApiEx(
-        L"kernel32",
-        "IsDebuggerPresent",
-        reinterpret_cast<void*>(&is_debugger_present_hook),
-        reinterpret_cast<void**>(&fn_is_debugger_present),
-        &target
-    );
-
-    if (ret != MH_OK || MH_EnableHook(target) != MH_OK) {
-        BLREDIRECT_LOG("failed to hook IsDebuggerPresent: {}", MH_StatusToString(ret));
-    }
 }
 
 }  // namespace blredirect

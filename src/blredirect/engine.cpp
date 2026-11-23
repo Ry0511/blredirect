@@ -1,40 +1,43 @@
+#include "blcore/engine/engine.h"
+#include "blcore/ue3/mapping/field.h"
+#include "blcore/ue3/mapping/vfunc.h"
+#include "blcore/util/sigscan.h"
+
 #include <libhat.hpp>
 
-#include <cstring>
 #include <fstream>
 
 #include "blredirect/engine.h"
-#include "blredirect/logging.h"
 
-namespace blredirect::ue3 {
+namespace blredirect {
 
-////////////////////////////////////////////////////////////////////////////////
-// | GLOBALS |
-////////////////////////////////////////////////////////////////////////////////
+namespace engine = blcore::engine;
+namespace sigscan = blcore::sigscan;
+namespace ue3 = blcore::ue3;
 
 namespace {
 
-using IndexToObjectFn = UObject*(__thiscall*)(ULinkerLoad * self, int32_t index);
+using IndexToObjectFn = ue3::UObject*(__thiscall*)(ue3::UObject * self, int32_t index);
 
-using GetExportPathNameFn = FString*(__thiscall*)(ULinker * self,
+using GetExportPathNameFn = FString*(__thiscall*)(ue3::UObject * self,
                                                   FString* out,
                                                   int32_t index,
                                                   const wchar_t* fake_root,
                                                   uint32_t resolve_forced_exports);
 
-using StaticLoadObjectFn = UObject*(__cdecl*)(UClass * cls,
-                                              UObject* outer,
-                                              const wchar_t* name,
-                                              const wchar_t* filename,
-                                              uint32_t load_flags,
-                                              void* sandbox,
-                                              uint32_t allow_object_reconciliation);
+using FindPackageFileSig = uint32_t(
+    const wchar_t* name,
+    const FGuid* guid,
+    FString* out_filename,
+    const wchar_t* language
+);
+
+constexpr size_t LINKER_ROOT = 0x3C;
+constexpr size_t EXPORT_MAP = 0xD8;
+constexpr size_t FIND_PACKAGE_FILE = 2;
 
 IndexToObjectFn fn_index_to_object = nullptr;
 GetExportPathNameFn fn_get_export_path_name = nullptr;
-StaticLoadObjectFn fn_static_load_object = nullptr;
-
-FMalloc** gmalloc = nullptr;
 FPackageFileCache** gpackage_file_cache = nullptr;
 
 // UObject* ULinkerLoad::IndexToObject(PACKAGE_INDEX Index)
@@ -77,31 +80,8 @@ constexpr auto GET_EXPORT_PATH_NAME_SIG = hat::compile_signature<
     " 89 7C 24 1C"           // mov [esp + 0x1c], edi
     >();
 
-// UObject* UObject::StaticLoadObject
-constexpr auto STATIC_LOAD_OBJECT_SIG = hat::compile_signature<
-    " 55"                 // push ebp
-    " 8B EC"              // mov ebp, esp
-    " 6A FF"              // push -1
-    " 68 ?? ?? ?? ??"     // push handler
-    " 64 A1 00 00 00 00"  // mov eax, fs:[0]
-    " 50"                 // push eax
-    " 83 EC 68"           // sub esp, 0x68
-    " 53 56 57"           // push ebx; push esi; push edi
-    " A1 ?? ?? ?? ??"     // mov eax, [security_cookie]
-    " 33 C5"              // xor eax, ebp
-    " 50"                 // push eax
-    " 8D 45 F4"           // lea eax, [ebp - 0xc]
-    " 64 A3 00 00 00 00"  // mov fs:[0], eax
-    " 89 65 F0"           // mov [ebp - 0x10], esp
-    " 8B 75 10"           // mov esi, [ebp + 0x10] (InName)
-    " 33 FF"              // xor edi, edi
-    " 89 7D EC"           // mov [ebp - 0x14], edi
-    " 3B F7"              // cmp esi, edi
-    " 74"                 // je
-    >();
-
 constexpr auto GPACKAGE_FILE_CACHE_SIG = hat::compile_signature<
-    " 8B 0D ?? ?? ?? ??"  // mov ecx, [GPackageFileCache]
+    " 8B 0D ?? ?? ?? ??"  // mov ecx, [GPackageFileCache] <-
     " 8B 11"              // mov edx, [ecx]
     " 6A 00"              // push 0 (Language)
     " 8D 75 CC"           // lea esi, [ebp - 0x34] (OutFileName)
@@ -113,118 +93,76 @@ constexpr auto GPACKAGE_FILE_CACHE_SIG = hat::compile_signature<
     " FF D0"              // call eax
     >();
 
-constexpr auto GMALLOC_SIG = hat::compile_signature<
-    " 89 0D ?? ?? ?? ??"  // mov [GMalloc], ecx
-    " 8B 11"              // mov edx, [ecx]
-    >();
-
-////////////////////////////////////////////////////////////////////////////////
-// | HELPERS |
-////////////////////////////////////////////////////////////////////////////////
-
-template <typename T, typename Sig>
-T find_function(const char* name, const Sig& signature) {
-    const auto result = hat::find_pattern(signature, ".text");
-
-    if (!result.has_result()) {
-        BLREDIRECT_LOG("couldn't find {}", name);
-        return nullptr;
-    }
-
-    return reinterpret_cast<T>(result.get());
-}
-
-template <typename T, typename Sig>
-T* find_global(const char* name, const Sig& signature) {
-    const auto result = hat::find_pattern(signature, ".text");
-
-    if (!result.has_result()) {
-        BLREDIRECT_LOG("couldn't find {}", name);
-        return nullptr;
-    }
-
-    T* global = nullptr;
-    std::memcpy(static_cast<void*>(&global), result.get() + 2, sizeof(global));
-    return global;
+std::wstring take_string(FString& str) {
+    std::wstring result = str.Data != nullptr ? str.Data : L"";
+    engine::gmalloc().free(str.Data);
+    str = {};
+    return result;
 }
 
 }  // namespace
 
-////////////////////////////////////////////////////////////////////////////////
-// | PUBLIC API |
-////////////////////////////////////////////////////////////////////////////////
-
-bool init() {
-    fn_index_to_object = find_function<IndexToObjectFn>("ULinkerLoad::IndexToObject", INDEX_TO_OBJECT_SIG);
-    fn_get_export_path_name = find_function<GetExportPathNameFn>("ULinker::GetExportPathName", GET_EXPORT_PATH_NAME_SIG);
-    fn_static_load_object = find_function<StaticLoadObjectFn>("UObject::StaticLoadObject", STATIC_LOAD_OBJECT_SIG);
-    gmalloc = find_global<FMalloc*>("GMalloc", GMALLOC_SIG);
-    gpackage_file_cache = find_global<FPackageFileCache*>("GPackageFileCache", GPACKAGE_FILE_CACHE_SIG);
+bool find_engine() {
+    fn_index_to_object = reinterpret_cast<IndexToObjectFn>(
+        sigscan::find("ULinkerLoad::IndexToObject", INDEX_TO_OBJECT_SIG)
+    );
+    fn_get_export_path_name = reinterpret_cast<GetExportPathNameFn>(
+        sigscan::find("ULinker::GetExportPathName", GET_EXPORT_PATH_NAME_SIG)
+    );
+    gpackage_file_cache = sigscan::find_global<FPackageFileCache*>(
+        "GPackageFileCache",
+        GPACKAGE_FILE_CACHE_SIG,
+        2
+    );
 
     return fn_index_to_object != nullptr
            && fn_get_export_path_name != nullptr
-           && fn_static_load_object != nullptr
-           && gmalloc != nullptr
            && gpackage_file_cache != nullptr;
 }
 
-void free(void* ptr) {
-    if (ptr != nullptr && gmalloc != nullptr && *gmalloc != nullptr) {
-        FMalloc* malloc = *gmalloc;
-        malloc->vtable->free(malloc, ptr);
-    }
-}
-
-UObject* index_to_object(ULinkerLoad* linker, int32_t index) {
+ue3::UObject* index_to_object(ue3::UObject* linker, int32_t index) {
     return fn_index_to_object(linker, index);
 }
 
-std::wstring get_export_path_name(ULinker* linker, int32_t index, const wchar_t* fake_root, bool resolve_forced_exports) {
-    FString path{};
-    fn_get_export_path_name(linker, &path, index, fake_root, resolve_forced_exports ? 1 : 0);
-    std::wstring result = path.Data != nullptr ? path.Data : L"";
-    free(path.Data);
-    return result;
-}
-
-UObject* static_load_object(
-    UClass* cls,
-    UObject* outer,
-    const wchar_t* name,
-    const wchar_t* filename,
-    uint32_t load_flags,
-    void* sandbox,
-    bool allow_object_reconciliation
+std::wstring get_export_path_name(
+    ue3::UObject* linker,
+    int32_t index,
+    const wchar_t* fake_root,
+    bool resolve_forced_exports
 ) {
-    return fn_static_load_object(
-        cls,
-        outer,
-        name,
-        filename,
-        load_flags,
-        sandbox,
-        allow_object_reconciliation ? 1 : 0
-    );
-}
-
-UObject* get_outermost(UObject* obj) {
-    while (obj->Outer != nullptr) {
-        obj = obj->Outer;
-    }
-    return obj;
+    FString path{};
+    fn_get_export_path_name(linker, &path, index, fake_root, resolve_forced_exports ? 1U : 0U);
+    return take_string(path);
 }
 
 std::wstring find_package_file(const wchar_t* package) {
-    FPackageFileCache* cache = *gpackage_file_cache;
-
     FString filename{};
-    const auto found = cache->vtable->FindPackageFile(cache, package, nullptr, &filename, nullptr);
+    const uint32_t found = ue3::invoke_virtual<FindPackageFileSig>(
+        *gpackage_file_cache,
+        FIND_PACKAGE_FILE,
+        package,
+        nullptr,
+        &filename,
+        nullptr
+    );
 
-    std::wstring result = (found != 0 && filename.Data != nullptr)
-                              ? filename.Data
-                              : L"";
-    free(filename.Data);
-    return result;
+    std::wstring result = take_string(filename);
+    return found != 0 ? result : L"";
+}
+
+ue3::UObject* linker_root(ue3::UObject* linker) {
+    return ue3::field<ue3::UObject*>(linker, LINKER_ROOT);
+}
+
+TChunkedArray<FObjectExport>& export_map(ue3::UObject* linker) {
+    return ue3::field<TChunkedArray<FObjectExport>>(linker, EXPORT_MAP);
+}
+
+ue3::UObject* outermost(ue3::UObject* obj) {
+    while (obj->Outer() != nullptr) {
+        obj = obj->Outer();
+    }
+    return obj;
 }
 
 std::optional<uint32_t> read_package_flags(const std::wstring& file) {
@@ -268,4 +206,4 @@ std::optional<uint32_t> read_package_flags(const std::wstring& file) {
     return package_flags;
 }
 
-}  // namespace blredirect::ue3
+}  // namespace blredirect

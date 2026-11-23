@@ -1,8 +1,26 @@
 [sources]
-include = ["src/blredirect/**/*.cpp", "src/blredirect/**/*.h"]
+include = ["src/**/*.cpp", "src/**/*.h"]
 exclude = []
 
+[matrix]
+arch = ["x86"]
+build = ["dbg", "rel"]
+
+[[preset]]
+name = "msvc-{arch}-{build}"
+
+[[variable]]
+when = { build = "dbg" }
+steps = ["setup", "build"]
+
+[[variable]]
+when = { build = "rel" }
+steps = ["setup", "build", "install", "check", "format"]
+
+[[variable]]
+when = { arch = "x86" }
+plugin_dir = "Binaries/Plugins/blcore"
+
 [[package]]
-include = ["blredirect.dll", "blredirect.pdb"]
-exclude = []
-dest = "Binaries/Plugins"
+preset = "*-rel"
+files = [{ include = ["blredirect.dll", "blredirect.pdb"], dest = "{plugin_dir}" }]
