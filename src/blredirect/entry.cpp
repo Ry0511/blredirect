@@ -7,9 +7,8 @@
 
 namespace {
 
-constexpr std::string_view NAME = "blredirect";
-
 void BLCORE_CALL get_name(const char** out_name, size_t* out_size) {
+    constexpr std::string_view NAME{"blredirect"};
     *out_name = NAME.data();
     *out_size = NAME.size();
 }
