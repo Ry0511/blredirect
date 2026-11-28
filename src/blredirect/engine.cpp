@@ -1,13 +1,16 @@
+#include "blredirect/engine.h"
+
 #include "blcore/ue3/fstring.h"
 #include "blcore/ue3/mapping/field.h"
 #include "blcore/ue3/mapping/vfunc.h"
 #include "blcore/util/sigscan.h"
+#include "blredirect/types.h"
 
 #include <libhat.hpp>
 
 #include <fstream>
-
-#include "blredirect/engine.h"
+#include <optional>
+#include <string>
 
 namespace blredirect {
 
@@ -18,11 +21,17 @@ namespace {
 
 using IndexToObjectFn = ue3::UObject*(__thiscall*)(ue3::UObject * self, int32_t index);
 
-using GetExportPathNameFn = ue3::FString*(__thiscall*)(ue3::UObject * self,
-                                                       ue3::FString* out,
-                                                       int32_t index,
-                                                       const wchar_t* fake_root,
-                                                       uint32_t resolve_forced_exports);
+// clang-format off
+
+using GetExportPathNameFn = ue3::FString*(__thiscall*)(
+    ue3::UObject* self,
+    ue3::FString* out,
+    int32_t index,
+    const wchar_t* fake_root,
+    uint32_t resolve_forced_exports
+);
+
+// clang-format on
 
 using FindPackageFileSig = uint32_t(
     const wchar_t* name,
@@ -35,9 +44,9 @@ constexpr size_t LINKER_ROOT = 0x3C;
 constexpr size_t EXPORT_MAP = 0xD8;
 constexpr size_t FIND_PACKAGE_FILE = 2;
 
-IndexToObjectFn fn_index_to_object = nullptr;
-GetExportPathNameFn fn_get_export_path_name = nullptr;
-FPackageFileCache** gpackage_file_cache = nullptr;
+IndexToObjectFn _fn_index_to_object{nullptr};
+GetExportPathNameFn _fn_get_export_path_name{nullptr};
+FPackageFileCache** _gpackage_file_cache{nullptr};
 
 // UObject* ULinkerLoad::IndexToObject(PACKAGE_INDEX Index)
 constexpr auto INDEX_TO_OBJECT_SIG = hat::compile_signature<
@@ -95,25 +104,25 @@ constexpr auto GPACKAGE_FILE_CACHE_SIG = hat::compile_signature<
 }  // namespace
 
 bool find_engine() {
-    fn_index_to_object = reinterpret_cast<IndexToObjectFn>(
+    _fn_index_to_object = reinterpret_cast<IndexToObjectFn>(
         sigscan::find("ULinkerLoad::IndexToObject", INDEX_TO_OBJECT_SIG)
     );
-    fn_get_export_path_name = reinterpret_cast<GetExportPathNameFn>(
+    _fn_get_export_path_name = reinterpret_cast<GetExportPathNameFn>(
         sigscan::find("ULinker::GetExportPathName", GET_EXPORT_PATH_NAME_SIG)
     );
-    gpackage_file_cache = sigscan::find_global<FPackageFileCache*>(
+    _gpackage_file_cache = sigscan::find_global<FPackageFileCache*>(
         "GPackageFileCache",
         GPACKAGE_FILE_CACHE_SIG,
         2
     );
 
-    return fn_index_to_object != nullptr
-           && fn_get_export_path_name != nullptr
-           && gpackage_file_cache != nullptr;
+    return _fn_index_to_object != nullptr
+           && _fn_get_export_path_name != nullptr
+           && _gpackage_file_cache != nullptr;
 }
 
 ue3::UObject* index_to_object(ue3::UObject* linker, int32_t index) {
-    return fn_index_to_object(linker, index);
+    return _fn_index_to_object(linker, index);
 }
 
 std::wstring get_export_path_name(
@@ -123,14 +132,14 @@ std::wstring get_export_path_name(
     bool resolve_forced_exports
 ) {
     ue3::FString path{};
-    fn_get_export_path_name(linker, &path, index, fake_root, resolve_forced_exports ? 1U : 0U);
+    _fn_get_export_path_name(linker, &path, index, fake_root, resolve_forced_exports ? 1U : 0U);
     return std::wstring{path.view()};
 }
 
 std::wstring find_package_file(const wchar_t* package) {
     ue3::FString filename{};
     const uint32_t found = ue3::invoke_virtual<FindPackageFileSig>(
-        *gpackage_file_cache,
+        *_gpackage_file_cache,
         FIND_PACKAGE_FILE,
         package,
         nullptr,
@@ -157,8 +166,7 @@ ue3::UObject* outermost(ue3::UObject* obj) {
 }
 
 std::optional<uint32_t> read_package_flags(const std::wstring& file) {
-    // quickly probe a packages header and grab its flags, any uncooked packages are likely to have
-    // been modified. See: https://eliotvu.com/page/unreal-package-file-format
+    // the summary layout: https://eliotvu.com/page/unreal-package-file-format
     constexpr uint32_t PACKAGE_FILE_MAGIC = 0x9E2A83C1;
 
     std::ifstream stream{file, std::ios::binary};
@@ -167,11 +175,11 @@ std::optional<uint32_t> read_package_flags(const std::wstring& file) {
         return stream.good();
     };
 
-    uint32_t tag = 0;
-    uint32_t file_version = 0;
-    int32_t total_header_size = 0;
-    int32_t folder_name_length = 0;
-    uint32_t package_flags = 0;
+    uint32_t tag{0};
+    uint32_t file_version{0};
+    int32_t total_header_size{0};
+    int32_t folder_name_length{0};
+    uint32_t package_flags{0};
 
     if (
         !read(tag)
@@ -184,7 +192,7 @@ std::optional<uint32_t> read_package_flags(const std::wstring& file) {
     }
 
     stream.seekg(
-        folder_name_length >= 0
+        (folder_name_length >= 0)
             ? folder_name_length
             : -folder_name_length * static_cast<int32_t>(sizeof(wchar_t)),
         std::ios::cur

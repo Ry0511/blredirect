@@ -1,21 +1,22 @@
+#include "blredirect/redirect.h"
+
 #include "blcore/blcore.h"
 #include "blcore/engine/engine.h"
+#include "blcore/ue3/uobject/uclass.h"
+#include "blcore/ue3/uobject/uobject.h"
 #include "blcore/util/common.h"
 #include "blcore/util/hook.h"
 #include "blcore/util/logging.h"
 #include "blcore/util/sigscan.h"
+#include "blredirect/engine.h"
+#include "blredirect/flags.h"
+#include "blredirect/types.h"
 
 #include <libhat.hpp>
 
+#include <optional>
 #include <string>
 #include <unordered_map>
-
-#include "blcore/ue3/uobject/uclass.h"
-#include "blcore/ue3/uobject/uobject.h"
-#include "blredirect/engine.h"
-#include "blredirect/flags.h"
-#include "blredirect/redirect.h"
-#include "blredirect/types.h"
 
 namespace blredirect {
 
@@ -52,18 +53,17 @@ constexpr auto CREATE_EXPORT_SIG = hat::compile_signature<
 
 using CreateExportFn = ue3::UObject*(__thiscall*)(ue3::UObject * self, int32_t index);
 
-CreateExportFn fn_create_export = nullptr;
+CreateExportFn _fn_create_export{nullptr};
 
 // NOLINTNEXTLINE(*-throwing-static-initialization)
-std::unordered_map<uint64_t, bool> mod_packages;
+std::unordered_map<uint64_t, bool> _mod_packages;
 
 ////////////////////////////////////////////////////////////////////////////////
 // | Package Filter |
 ////////////////////////////////////////////////////////////////////////////////
 
-// HACK - since if we redirect every load we will hit the memory limit quite quickly and
-//  crash. So instead we only redirect an export if the package file itself is not cooked which
-//  means it has been modified (saved with the editor).
+// redirecting every forced export runs the game out of memory, so only packages saved uncooked
+// (edited) count as mods
 bool is_mod_package(ue3::UObject* linker, const FObjectExport& exp) {
     int32_t top_index = exp.OuterIndex - 1;
     const FObjectExport* top = export_map(linker).at(top_index);
@@ -79,12 +79,12 @@ bool is_mod_package(ue3::UObject* linker, const FObjectExport& exp) {
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(top->ObjectName.Index)) << 32)
                          | static_cast<uint32_t>(top->ObjectName.Number);
 
-    auto [it, inserted] = mod_packages.try_emplace(key, false);
+    auto [it, inserted] = _mod_packages.try_emplace(key, false);
 
     if (inserted) {
         const std::wstring package = get_export_path_name(linker, top_index, nullptr, true);
         const std::wstring file = find_package_file(package.c_str());
-        const auto flags = file.empty() ? std::nullopt : read_package_flags(file);
+        const auto flags = (file.empty()) ? std::nullopt : read_package_flags(file);
 
         it->second = flags.has_value() && (*flags & PKG_Cooked) == 0;
         if (it->second) {
@@ -142,15 +142,8 @@ ue3::UObject* __fastcall create_export_hook(
 ) {
     const FObjectExport* exp = export_map(self).at(index);
 
-    // Just as a quick note a Forced Export is an object that has been copied in its entirety to
-    // another package. The engine loads it under the same name but loads it from the cooked package
-    // instead of from the package it was taken from. The startup file is an example of a package
-    // with a lot of forced exports but its any cooked package even script packages can have forced
-    // exports.
-
-    // We only care about forced exports everything else is fine to fall through as normal. This
-    // also handles the function being called recursively problem. Only forced exports of packages
-    // a mod replaced load from their stored package, everything else uses the cooked copy.
+    // a forced export is a full copy of another package's object; only a mod package's copies are
+    // redirected, and the loaded object being set stops the recursion through StaticLoadObject
     if (
         exp == nullptr
         || exp->Object != nullptr
@@ -159,7 +152,7 @@ ue3::UObject* __fastcall create_export_hook(
         || exp->ClassIndex == 0
         || !is_mod_package(self, *exp)
     ) {
-        return fn_create_export(self, index);
+        return _fn_create_export(self, index);
     }
 
     ue3::UObject* obj = load_from_package(self, index, *exp);
@@ -167,7 +160,7 @@ ue3::UObject* __fastcall create_export_hook(
         return obj;
     }
 
-    return fn_create_export(self, index);
+    return _fn_create_export(self, index);
 }
 
 }  // namespace
@@ -179,14 +172,6 @@ ue3::UObject* __fastcall create_export_hook(
 bool install() {
     void* create_export = blcore::sigscan::find("ULinkerLoad::CreateExport", CREATE_EXPORT_SIG);
     const bool found_engine = find_engine();
-
-    if (engine::static_load_object_address() == nullptr) {
-        BLCORE_ERROR("StaticLoadObject isn't available");
-    }
-
-    if (engine::gmalloc().data() == nullptr) {
-        BLCORE_ERROR("GMalloc isn't available");
-    }
 
     if (
         create_export == nullptr
@@ -201,7 +186,7 @@ bool install() {
         "ULinkerLoad::CreateExport",
         create_export,
         reinterpret_cast<CreateExportFn>(&create_export_hook),
-        &fn_create_export
+        &_fn_create_export
     );
 }
 

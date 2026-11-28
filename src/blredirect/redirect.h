@@ -3,7 +3,7 @@
 
 namespace blredirect {
 
-bool install();
+[[nodiscard]] bool install();
 
 }  // namespace blredirect
 

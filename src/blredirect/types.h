@@ -55,11 +55,11 @@ struct TChunkedArray {
     int32_t NumElements;
     int32_t MaxElements;
 
-    FChunk* data() {
-        return SecondaryChunks != nullptr ? SecondaryChunks : InlineChunks;
+    [[nodiscard]] FChunk* data() {
+        return (SecondaryChunks != nullptr) ? SecondaryChunks : InlineChunks;
     }
 
-    T* at(int32_t flat_index) {
+    [[nodiscard]] T* at(int32_t flat_index) {
         if (flat_index < 0 || flat_index >= NumElements) {
             return nullptr;
         }
@@ -72,7 +72,7 @@ struct TChunkedArray {
         }
 
         FChunk& chunk = data()[chunk_index];
-        return chunk.Data == nullptr ? nullptr : chunk.Data + index;
+        return (chunk.Data == nullptr) ? nullptr : chunk.Data + index;
     }
 };
 
