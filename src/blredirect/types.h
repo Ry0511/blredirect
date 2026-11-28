@@ -10,8 +10,6 @@ namespace blredirect {
 
 #pragma pack(push, 4)
 
-using FString = blcore::ue3::TArray<wchar_t>;
-
 struct FGuid {
     uint32_t A{0};
     uint32_t B{0};

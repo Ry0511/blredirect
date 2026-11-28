@@ -1,4 +1,4 @@
-#include "blcore/engine/engine.h"
+#include "blcore/ue3/fstring.h"
 #include "blcore/ue3/mapping/field.h"
 #include "blcore/ue3/mapping/vfunc.h"
 #include "blcore/util/sigscan.h"
@@ -11,7 +11,6 @@
 
 namespace blredirect {
 
-namespace engine = blcore::engine;
 namespace sigscan = blcore::sigscan;
 namespace ue3 = blcore::ue3;
 
@@ -19,16 +18,16 @@ namespace {
 
 using IndexToObjectFn = ue3::UObject*(__thiscall*)(ue3::UObject * self, int32_t index);
 
-using GetExportPathNameFn = FString*(__thiscall*)(ue3::UObject * self,
-                                                  FString* out,
-                                                  int32_t index,
-                                                  const wchar_t* fake_root,
-                                                  uint32_t resolve_forced_exports);
+using GetExportPathNameFn = ue3::FString*(__thiscall*)(ue3::UObject * self,
+                                                       ue3::FString* out,
+                                                       int32_t index,
+                                                       const wchar_t* fake_root,
+                                                       uint32_t resolve_forced_exports);
 
 using FindPackageFileSig = uint32_t(
     const wchar_t* name,
     const FGuid* guid,
-    FString* out_filename,
+    ue3::FString* out_filename,
     const wchar_t* language
 );
 
@@ -93,13 +92,6 @@ constexpr auto GPACKAGE_FILE_CACHE_SIG = hat::compile_signature<
     " FF D0"              // call eax
     >();
 
-std::wstring take_string(FString& str) {
-    std::wstring result = str.Data != nullptr ? str.Data : L"";
-    engine::gmalloc().free(str.Data);
-    str = {};
-    return result;
-}
-
 }  // namespace
 
 bool find_engine() {
@@ -130,13 +122,13 @@ std::wstring get_export_path_name(
     const wchar_t* fake_root,
     bool resolve_forced_exports
 ) {
-    FString path{};
+    ue3::FString path{};
     fn_get_export_path_name(linker, &path, index, fake_root, resolve_forced_exports ? 1U : 0U);
-    return take_string(path);
+    return std::wstring{path.view()};
 }
 
 std::wstring find_package_file(const wchar_t* package) {
-    FString filename{};
+    ue3::FString filename{};
     const uint32_t found = ue3::invoke_virtual<FindPackageFileSig>(
         *gpackage_file_cache,
         FIND_PACKAGE_FILE,
@@ -146,8 +138,7 @@ std::wstring find_package_file(const wchar_t* package) {
         nullptr
     );
 
-    std::wstring result = take_string(filename);
-    return found != 0 ? result : L"";
+    return (found != 0) ? std::wstring{filename.view()} : std::wstring{};
 }
 
 ue3::UObject* linker_root(ue3::UObject* linker) {
