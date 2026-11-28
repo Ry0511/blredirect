@@ -5,22 +5,25 @@ exclude = []
 [matrix]
 arch = ["x86"]
 build = ["dbg", "rel"]
+toolchain = ["msvc"]
 
 [[preset]]
-name = "msvc-{arch}-{build}"
+name = "{toolchain}-{arch}-{build}"
 
 [[variable]]
-when = { build = "dbg" }
-steps = ["setup", "build"]
+key_on = "build"
+steps = [
+    ["dbg", ["setup", "build"]],
+    ["rel", ["setup", "build", "install", "check", "format"]],
+]
 
 [[variable]]
-when = { build = "rel" }
-steps = ["setup", "build", "install", "check", "format"]
-
-[[variable]]
-when = { arch = "x86" }
-plugin_dir = "Binaries/Plugins/blcore"
+key_on = "arch"
+plugin_dir = [
+    ["x86", "Binaries/Plugins/blcore"],
+]
 
 [[package]]
+archive = "{project}-{version}-{toolchain}-{arch}"
 preset = "*-rel"
 files = [{ include = ["blredirect.dll", "blredirect.pdb"], dest = "{plugin_dir}" }]
