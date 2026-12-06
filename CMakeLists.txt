@@ -9,7 +9,8 @@ include(FetchContent)
 FetchContent_Declare(
     blcore
     GIT_REPOSITORY https://github.com/Ry0511/blcore.git
-    GIT_TAG v0.2.1
+    GIT_TAG v0.2.2
+    GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(blcore)
 
@@ -18,6 +19,7 @@ file(GLOB_RECURSE BLREDIRECT_SOURCE_LIST CONFIGURE_DEPENDS src/blredirect/*.cpp 
 add_library(blredirect SHARED ${BLREDIRECT_SOURCE_LIST})
 target_include_directories(blredirect PRIVATE src)
 target_link_libraries(blredirect PRIVATE blcore::blcore)
+target_compile_options(blredirect PRIVATE ${TOOLCHAIN_WARNING_OPTIONS})
 target_compile_definitions(
     blredirect
     PRIVATE
@@ -26,12 +28,5 @@ target_compile_definitions(
     BLREDIRECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}
 )
 
-if(MSVC)
-    target_compile_options(blredirect PRIVATE /W4 /EHsc /utf-8)
-endif()
-
 install(TARGETS blredirect RUNTIME DESTINATION .)
-
-if(MSVC)
-    install(FILES $<TARGET_PDB_FILE:blredirect> DESTINATION . OPTIONAL)
-endif()
+install(FILES $<TARGET_PDB_FILE:blredirect> DESTINATION . OPTIONAL)
